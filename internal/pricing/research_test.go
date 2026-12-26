@@ -40,10 +40,20 @@ func TestResearchVerifiesCitations(t *testing.T) {
 	var sawSources []source
 	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
+			ToolChoice struct {
+				Type     string
+				Function struct{ Name string }
+			} `json:"tool_choice"`
 			Model    string                     `json:"model"`
 			Messages []struct{ Content string } `json:"messages"`
 		}
-		_ = json.NewDecoder(r.Body).Decode(&req)
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("decode LLM request: %v", err)
+			return
+		}
+		if req.ToolChoice.Type != "function" || req.ToolChoice.Function.Name != "record_prices" {
+			t.Error("force the record_prices tool because the gateway drops response_format for ChatGPT models")
+		}
 		var in struct{ Sources []source }
 		_ = json.Unmarshal([]byte(req.Messages[1].Content), &in)
 		sawSources = in.Sources

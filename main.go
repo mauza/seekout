@@ -97,124 +97,127 @@ func main() {
 		}
 	}
 
-	app.OnServe().BindFunc(func(se *core.ServeEvent) error {
-		// Migrations have run by now. Registered source/alerter types and
-		// listing kinds join their select fields here, so adding one needs
-		// no migration.
-		if err := hooks.SyncSelects(app); err != nil {
-			return err
-		}
-
-		// What the web UI builds its forms from: every source and alerter
-		// type with its config fields, and the listing kinds.
-		se.Router.GET("/api/seekout/plugins", func(e *core.RequestEvent) error {
-			return e.JSON(http.StatusOK, map[string]any{
-				"sources":  sources.Infos(),
-				"alerters": alerters.Infos(),
-				"kinds":    listing.Kinds,
-			})
-		}).Bind(apis.RequireAuth())
-
-		// Kubernetes probes hit /api/health every few seconds; logging each
-		// success buried everything else in the request log (and wrote to
-		// auxiliary.db constantly). Failures are still logged.
-		se.Router.BindFunc(func(e *core.RequestEvent) error {
-			if e.Request.URL.Path == "/api/health" {
-				return apis.SkipSuccessActivityLog().Func(e)
-			}
-			return e.Next()
-		})
-
-		// Live preview for the seeker editor: which stored listings a
-		// seeker with these settings would have matched.
-		se.Router.POST("/api/seekout/preview", func(e *core.RequestEvent) error {
-			var in previewRequest
-			if err := e.BindBody(&in); err != nil {
-				return e.BadRequestError("invalid body", err)
-			}
-			out, err := preview(app, in)
-			if err != nil {
-				return e.BadRequestError(err.Error(), nil)
-			}
-			return e.JSON(http.StatusOK, out)
-		}).Bind(apis.RequireAuth())
-
-		// On-demand poll for one source (the web UI's "poll now" button).
-		// The pipeline runs on a context detached from the request: a client
-		// that disconnects mid-poll must not cancel alert delivery and leave
-		// listings stored with their notifications half-sent.
-		se.Router.POST("/api/seekout/sources/{id}/poll", func(e *core.RequestEvent) error {
-			src, err := app.FindRecordById("sources", e.Request.PathValue("id"))
-			if err != nil {
-				return e.NotFoundError("source not found", err)
-			}
-			ctx, cancel := context.WithTimeout(context.WithoutCancel(e.Request.Context()), 10*time.Minute)
-			defer cancel()
-			stats, err := pipeline.PollSource(ctx, app, src)
-			if errors.Is(err, pipeline.ErrBusy) {
-				return e.Error(http.StatusConflict, "This source is already being polled; try again in a minute.", nil)
-			}
-			if err != nil {
-				return e.BadRequestError("poll failed", err)
-			}
-			return e.JSON(http.StatusOK, stats)
-		}).Bind(apis.RequireAuth())
-
-		// Price tracking: items with their current estimate, and one
-		// item's observations and research. Shared data, like listings.
-		se.Router.GET("/api/seekout/items", func(e *core.RequestEvent) error {
-			items, err := pricing.Items(app, 90, 30*24*time.Hour)
-			if err != nil {
-				return e.InternalServerError("items", err)
-			}
-			return e.JSON(http.StatusOK, map[string]any{"items": items, "enabled": pipeline.Pricing != nil})
-		}).Bind(apis.RequireAuth())
-		se.Router.GET("/api/seekout/items/{id}", func(e *core.RequestEvent) error {
-			d, err := pricing.Item(app, e.Request.PathValue("id"), 90, 30*24*time.Hour)
-			if err != nil {
-				return e.NotFoundError("item not found", err)
-			}
-			return e.JSON(http.StatusOK, d)
-		}).Bind(apis.RequireAuth())
-
-		// Send a test notification through one of the caller's alerters.
-		se.Router.POST("/api/seekout/alerters/{id}/test", func(e *core.RequestEvent) error {
-			if err := pipeline.TestAlerter(e.Request.Context(), app, e.Request.PathValue("id"), e.Auth.Id); err != nil {
-				return e.BadRequestError("test alert failed", err)
-			}
-			return e.JSON(http.StatusOK, map[string]bool{"ok": true})
-		}).Bind(apis.RequireAuth())
-
-		// MCP for agents (Hermes). Auth is its own bearer check, so it
-		// answers MCP clients with a 401 + WWW-Authenticate they understand.
-		// Explicit methods: a method-less "/mcp" conflicts with the
-		// "GET /{path...}" static route below and panics the router.
-		mcpHandler := apis.WrapStdHandler(mcpserver.Handler(app, version))
-		for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodDelete} {
-			se.Router.Route(method, "/mcp", mcpHandler)
-		}
-
-		pub, err := fs.Sub(webFS, "web")
-		if err != nil {
-			return err
-		}
-
-		// The verification email links here. It needs an explicit route
-		// because the static handler has no index fallback and the token
-		// rides in the URL fragment.
-		se.Router.GET("/verify", func(e *core.RequestEvent) error {
-			return e.FileFS(pub, "verify.html")
-		})
-		// No index fallback: the UI has no client-side routes, and falling
-		// back would answer unknown /api/... paths with the SPA instead of 404.
-		se.Router.GET("/{path...}", apis.Static(pub, false))
-
-		return se.Next()
-	})
+	app.OnServe().BindFunc(serveRoutes)
 
 	if err := app.Start(); err != nil {
 		log.Fatal(err)
 	}
+}
+
+func serveRoutes(se *core.ServeEvent) error {
+	app := se.App
+	// Migrations have run by now. Registered source/alerter types and
+	// listing kinds join their select fields here, so adding one needs
+	// no migration.
+	if err := hooks.SyncSelects(app); err != nil {
+		return err
+	}
+
+	// What the web UI builds its forms from: every source and alerter
+	// type with its config fields, and the listing kinds.
+	se.Router.GET("/api/seekout/plugins", func(e *core.RequestEvent) error {
+		return e.JSON(http.StatusOK, map[string]any{
+			"sources":  sources.Infos(),
+			"alerters": alerters.Infos(),
+			"kinds":    listing.Kinds,
+		})
+	}).Bind(apis.RequireAuth())
+
+	// Kubernetes probes hit /api/health every few seconds; logging each
+	// success buried everything else in the request log (and wrote to
+	// auxiliary.db constantly). Failures are still logged.
+	se.Router.BindFunc(func(e *core.RequestEvent) error {
+		if e.Request.URL.Path == "/api/health" {
+			return apis.SkipSuccessActivityLog().Func(e)
+		}
+		return e.Next()
+	})
+
+	// Live preview for the seeker editor: which stored listings a
+	// seeker with these settings would have matched.
+	se.Router.POST("/api/seekout/preview", func(e *core.RequestEvent) error {
+		var in previewRequest
+		if err := e.BindBody(&in); err != nil {
+			return e.BadRequestError("invalid body", err)
+		}
+		out, err := preview(app, in)
+		if err != nil {
+			return e.BadRequestError(err.Error(), nil)
+		}
+		return e.JSON(http.StatusOK, out)
+	}).Bind(apis.RequireAuth())
+
+	// On-demand poll for one source (the web UI's "poll now" button).
+	// The pipeline runs on a context detached from the request: a client
+	// that disconnects mid-poll must not cancel alert delivery and leave
+	// listings stored with their notifications half-sent.
+	se.Router.POST("/api/seekout/sources/{id}/poll", func(e *core.RequestEvent) error {
+		src, err := app.FindRecordById("sources", e.Request.PathValue("id"))
+		if err != nil {
+			return e.NotFoundError("source not found", err)
+		}
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(e.Request.Context()), 10*time.Minute)
+		defer cancel()
+		stats, err := pipeline.PollSource(ctx, app, src)
+		if errors.Is(err, pipeline.ErrBusy) {
+			return e.Error(http.StatusConflict, "This source is already being polled; try again in a minute.", nil)
+		}
+		if err != nil {
+			return e.BadRequestError("poll failed", err)
+		}
+		return e.JSON(http.StatusOK, stats)
+	}).Bind(apis.RequireAuth())
+
+	// Price tracking: items with their current estimate, and one
+	// item's observations and research. Shared data, like listings.
+	se.Router.GET("/api/seekout/items", func(e *core.RequestEvent) error {
+		items, err := pricing.Items(app, 90, 30*24*time.Hour)
+		if err != nil {
+			return e.InternalServerError("items", err)
+		}
+		return e.JSON(http.StatusOK, map[string]any{"items": items, "enabled": pipeline.Pricing != nil})
+	}).Bind(apis.RequireAuth())
+	se.Router.GET("/api/seekout/items/{id}", func(e *core.RequestEvent) error {
+		d, err := pricing.Item(app, e.Request.PathValue("id"), 90, 30*24*time.Hour)
+		if err != nil {
+			return e.NotFoundError("item not found", err)
+		}
+		return e.JSON(http.StatusOK, d)
+	}).Bind(apis.RequireAuth())
+
+	// Send a test notification through one of the caller's alerters.
+	se.Router.POST("/api/seekout/alerters/{id}/test", func(e *core.RequestEvent) error {
+		if err := pipeline.TestAlerter(e.Request.Context(), app, e.Request.PathValue("id"), e.Auth.Id); err != nil {
+			return e.BadRequestError("test alert failed", err)
+		}
+		return e.JSON(http.StatusOK, map[string]bool{"ok": true})
+	}).Bind(apis.RequireAuth())
+
+	// MCP for agents (Hermes). Auth is its own bearer check, so it
+	// answers MCP clients with a 401 + WWW-Authenticate they understand.
+	// Explicit methods: a method-less "/mcp" conflicts with the
+	// "GET /{path...}" static route below and panics the router.
+	mcpHandler := apis.WrapStdHandler(mcpserver.Handler(app, version))
+	for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodDelete} {
+		se.Router.Route(method, "/mcp", mcpHandler)
+	}
+
+	pub, err := fs.Sub(webFS, "web")
+	if err != nil {
+		return err
+	}
+
+	// The verification email links here. It needs an explicit route
+	// because the static handler has no index fallback and the token
+	// rides in the URL fragment.
+	se.Router.GET("/verify", func(e *core.RequestEvent) error {
+		return e.FileFS(pub, "verify.html")
+	})
+	// No index fallback: the UI has no client-side routes, and falling
+	// back would answer unknown /api/... paths with the SPA instead of 404.
+	se.Router.GET("/{path...}", apis.Static(pub, false))
+
+	return se.Next()
 }
 
 type previewRequest struct {

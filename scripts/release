@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# Build and deploy the version already committed and pushed to main.
+set -euo pipefail
+
+dry_run=false
+if [[ ${1:-} == --dry-run ]]; then
+  dry_run=true
+  shift
+fi
+if [[ $# != 1 || -z $1 ]]; then
+  echo "usage: scripts/release [--dry-run] 'reason for this release'" >&2
+  exit 2
+fi
+
+cd "$(dirname "$0")/.."
+version=$(sed -nE 's/^const version = "([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' main.go)
+if [[ -z $version ]]; then
+  echo "set the release version in main.go before building" >&2
+  exit 1
+fi
+
+image=docker.mau.guru/library/seekout
+new="$image:$version"
+cluster_repo=${HOME_K8S:-"$HOME/Projects/home-k8s"}
+pin=apps/seekout/deployment.yaml
+old=$(awk -v prefix="$image:" '$1 == "image:" && index($2, prefix) == 1 {print $2}' "$cluster_repo/$pin")
+if [[ -z $old || $old == *$'\n'* ]]; then
+  echo "expected one Seekout image pin in $cluster_repo/$pin" >&2
+  exit 1
+fi
+if ! $dry_run; then
+  if [[ $old == "$new" ]]; then
+    echo "bump the version in main.go before releasing an image already pinned" >&2
+    exit 1
+  fi
+  if [[ $(git branch --show-current) != main || $(git rev-parse HEAD) != "$(git ls-remote origin refs/heads/main | cut -f1)" || -n $(git status --porcelain) ]]; then
+    echo "release from a clean checkout of the commit pushed to main" >&2
+    exit 1
+  fi
+fi
+
+run() {
+  if $dry_run; then
+    printf '%q ' "$@"
+    printf '\n'
+  else
+    "$@"
+  fi
+}
+
+run docker buildx build --builder multiarch-hostnet --platform linux/amd64,linux/arm64 -t "$new" --push .
+run cd "$cluster_repo"
+run ship-pin -a seekout -m "seekout $version: $1" "$old" "$new" "$pin"
+run curl -fsS https://seekout.mau.guru/api/health
+run kubectl -n seekout get pods

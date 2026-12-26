@@ -185,9 +185,12 @@ func TestPollKeepsEditsMadeDuringPoll(t *testing.T) {
 		if err := app.Save(live); err != nil {
 			t.Fatal(err)
 		}
+		app.OnRecordValidate("sources").BindFunc(func(e *core.RecordEvent) error {
+			return errors.New("source validation is unavailable during poll bookkeeping")
+		})
 	}
 	if _, err := PollSource(context.Background(), app, src); err != nil {
-		t.Fatal(err)
+		t.Fatalf("save poll bookkeeping on the fresh source with SaveNoValidate so a config validation error cannot hide the poll result: %v", err)
 	}
 	got, err := app.FindRecordById("sources", src.Id)
 	if err != nil {
