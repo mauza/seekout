@@ -39,4 +39,5 @@ Run against a copy of prod, never prod itself:
 Verified changes ship without asking: bump `version` in `main.go`, push `main`, `scripts/release "<why>"`. Replicas stay 1
 with `Recreate` (embedded SQLite).
 
+- Logs are in PocketBase's `_logs` table, not stdout (stdout is empty): `pb seekout logs`.
 - A source's failures land in its `last_error`; check it after source edits.
